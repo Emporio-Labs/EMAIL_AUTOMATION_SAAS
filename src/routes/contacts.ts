@@ -4,10 +4,36 @@ import { env } from '../config/env';
 import { TEST_CONTACTS } from '../config/test-context';
 import { requireAuth } from '../middleware/require-auth';
 import { requireTenant } from '../middleware/require-tenant';
+import { requireAuthOrApiKey } from '../middleware/require-scope';
 import { supabaseAdmin } from '../lib/supabase';
 import { normalizeEmail } from '../utils/normalize-email';
+import {
+  confirmChannelVerification,
+  lookupContactByChannel,
+  startChannelVerification,
+} from '../lib/contact-channels';
 
 export const contactsRouter = Router();
+
+const channelEnum = z.enum(['whatsapp', 'website']);
+
+const byChannelQuerySchema = z.object({
+  channel: channelEnum.default('whatsapp'),
+  address: z.string().trim().min(2).max(160),
+});
+
+const verifyStartSchema = z.object({
+  channel: channelEnum.default('whatsapp'),
+  address: z.string().trim().min(2).max(160),
+  email: z.string().trim().email(),
+  from: z.string().trim().email().optional(),
+});
+
+const verifyConfirmSchema = z.object({
+  channel: channelEnum.default('whatsapp'),
+  address: z.string().trim().min(2).max(160),
+  code: z.string().trim().min(4).max(16),
+});
 
 const contactSchema = z.object({
   email: z.string().trim().email(),
@@ -19,6 +45,89 @@ const contactSchema = z.object({
 const importSchema = z.object({
   contacts: z.array(contactSchema).min(1),
 });
+
+// ── Channel-to-Email Lookup & Verification (API key or dashboard) ────────────
+
+contactsRouter.get('/by-channel', requireAuthOrApiKey('contacts:read'), async (request, response) => {
+  const parsed = byChannelQuerySchema.safeParse(request.query);
+  if (!parsed.success) {
+    response.status(400).json({ error: 'Invalid query', issues: parsed.error.flatten() });
+    return;
+  }
+
+  try {
+    const record = await lookupContactByChannel(request.tenant!.id, parsed.data.channel, parsed.data.address);
+    if (!record) {
+      response.status(404).json({ error: 'Contact channel not found' });
+      return;
+    }
+    response.json(record);
+  } catch (err) {
+    console.error('[contacts/by-channel] error:', err);
+    response.status(500).json({ error: 'Failed to look up channel contact' });
+  }
+});
+
+contactsRouter.post('/verify/start', requireAuthOrApiKey('contacts:verify'), async (request, response) => {
+  const parsed = verifyStartSchema.safeParse(request.body);
+  if (!parsed.success) {
+    response.status(400).json({ error: 'Invalid payload', issues: parsed.error.flatten() });
+    return;
+  }
+
+  try {
+    const result = await startChannelVerification({
+      tenantId: request.tenant!.id,
+      tenantName: request.tenant!.name,
+      channel: parsed.data.channel,
+      address: parsed.data.address,
+      email: parsed.data.email,
+      from: parsed.data.from,
+    });
+    response.status(202).json(result);
+  } catch (err) {
+    console.error('[contacts/verify/start] error:', err);
+    response.status(500).json({ error: (err as Error).message || 'Failed to start email verification' });
+  }
+});
+
+contactsRouter.post('/verify/confirm', requireAuthOrApiKey('contacts:verify'), async (request, response) => {
+  const parsed = verifyConfirmSchema.safeParse(request.body);
+  if (!parsed.success) {
+    response.status(400).json({ error: 'Invalid payload', issues: parsed.error.flatten() });
+    return;
+  }
+
+  try {
+    const outcome = await confirmChannelVerification({
+      tenantId: request.tenant!.id,
+      channel: parsed.data.channel,
+      address: parsed.data.address,
+      code: parsed.data.code,
+    });
+
+    if (!outcome.ok) {
+      const status = outcome.reason === 'too_many_attempts' ? 429 : 400;
+      response.status(status).json({
+        verified: false,
+        reason: outcome.reason,
+        attemptsRemaining: outcome.attemptsRemaining,
+      });
+      return;
+    }
+
+    response.json({
+      verified: true,
+      email: outcome.email,
+      contact_id: outcome.contactId,
+    });
+  } catch (err) {
+    console.error('[contacts/verify/confirm] error:', err);
+    response.status(500).json({ error: 'Failed to confirm verification code' });
+  }
+});
+
+// ── Dashboard Contact Routes (JWT only) ──────────────────────────────────────
 
 contactsRouter.use(requireAuth, requireTenant);
 

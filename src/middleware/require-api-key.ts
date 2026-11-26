@@ -31,7 +31,7 @@ export async function requireApiKey(request: Request, response: Response, next: 
 
   const { data, error } = await supabaseAdmin
     .from('api_keys')
-    .select('id, tenant_id, name, key_preview, type, tenants!inner(id, name, slug, plan, rate_limit, monthly_email_limit, monthly_email_count, last_billing_reset, is_suspended, max_domains, max_sending_addresses, max_recipients_per_send, can_send_marketing, can_use_webhooks, can_track_opens, can_track_clicks, force_sandbox, trial_ends_at, internal_notes)')
+    .select('id, tenant_id, name, key_preview, type, scopes, tenants!inner(id, name, slug, plan, rate_limit, monthly_email_limit, monthly_email_count, last_billing_reset, is_suspended, max_domains, max_sending_addresses, max_recipients_per_send, can_send_marketing, can_use_webhooks, can_track_opens, can_track_clicks, force_sandbox, trial_ends_at, internal_notes)')
     .eq('key_hash', keyHash)
     .is('revoked_at', null)
     .maybeSingle();
@@ -62,6 +62,7 @@ export async function requireApiKey(request: Request, response: Response, next: 
     name: data.name,
     type: data.type as 'sandbox' | 'production',
     keyPreview: data.key_preview,
+    scopes: (data as { scopes?: string[] | null }).scopes ?? null,
   };
 
   request.keyType = data.type as 'sandbox' | 'production';

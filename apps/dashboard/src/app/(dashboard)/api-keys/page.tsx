@@ -10,10 +10,18 @@ type ApiKey = {
   name: string;
   key_preview: string;
   type: "sandbox" | "production";
+  scopes?: string[] | null;
   created_at: string;
   last_used_at: string | null;
   revoked_at?: string | null;
 };
+
+const CHATBOT_AGENT_SCOPES = [
+  "contacts:read",
+  "contacts:verify",
+  "campaigns:read",
+  "emails:send_on_request",
+];
 
 type ApiKeysResponse = { apiKeys: ApiKey[] };
 
@@ -26,8 +34,8 @@ export default function ApiKeysPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [createForm, setCreateForm] = useState<{ name: string; type: "sandbox" | "production" }>(
-    { name: "", type: "sandbox" },
+  const [createForm, setCreateForm] = useState<{ name: string; type: "sandbox" | "production"; accessMode: "full" | "chatbot" }>(
+    { name: "", type: "sandbox", accessMode: "full" },
   );
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -61,7 +69,7 @@ export default function ApiKeysPage() {
   }, [token]);
 
   function openCreate() {
-    setCreateForm({ name: "", type: "sandbox" });
+    setCreateForm({ name: "", type: "sandbox", accessMode: "full" });
     setCreateError(null);
     setCreatedKey(null);
     setCopied(false);
@@ -84,6 +92,7 @@ export default function ApiKeysPage() {
         body: JSON.stringify({
           name: createForm.name,
           type: createForm.type,
+          scopes: createForm.accessMode === "chatbot" ? CHATBOT_AGENT_SCOPES : null,
         }),
       });
       setItems((prev) => [res.apiKey, ...prev]);
@@ -176,6 +185,7 @@ export default function ApiKeysPage() {
                 <tr className="border-b border-border">
                   <th className="px-2 py-3 text-left">Name</th>
                   <th className="px-2 py-3 text-left">Type</th>
+                  <th className="px-2 py-3 text-left">Scope</th>
                   <th className="px-2 py-3 text-left">Preview</th>
                   <th className="px-2 py-3 text-left">Created</th>
                   <th className="px-2 py-3 text-left">Last used</th>
@@ -200,6 +210,11 @@ export default function ApiKeysPage() {
                           }
                         >
                           {row.type}
+                        </span>
+                      </td>
+                      <td className="px-2 py-3">
+                        <span className="inline-flex items-center rounded-full border border-border bg-surface-muted px-2.5 py-0.5 text-xs text-muted">
+                          {Array.isArray(row.scopes) && row.scopes.length > 0 ? "Chatbot scoped" : "Full access"}
                         </span>
                       </td>
                       <td className="px-2 py-3 font-mono text-foreground">{row.key_preview}</td>
@@ -335,6 +350,36 @@ export default function ApiKeysPage() {
                     >
                       Production key
                       <div className="mt-1 font-mono text-[11px]">sk_prod_</div>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2 text-sm text-muted">
+                  Access scope
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setCreateForm({ ...createForm, accessMode: "full" })}
+                      className={
+                        createForm.accessMode === "full"
+                          ? "rounded-2xl border border-accent bg-accent-soft px-4 py-3 text-left text-xs font-semibold text-accent-dark"
+                          : "rounded-2xl border border-border bg-surface-muted px-4 py-3 text-left text-xs font-semibold text-muted"
+                      }
+                    >
+                      Full access
+                      <div className="mt-1 font-normal text-[11px]">All API routes</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreateForm({ ...createForm, type: "production", accessMode: "chatbot" })}
+                      className={
+                        createForm.accessMode === "chatbot"
+                          ? "rounded-2xl border border-accent bg-accent-soft px-4 py-3 text-left text-xs font-semibold text-accent-dark"
+                          : "rounded-2xl border border-border bg-surface-muted px-4 py-3 text-left text-xs font-semibold text-muted"
+                      }
+                    >
+                      Chatbot / AI Agent
+                      <div className="mt-1 font-normal text-[11px]">Verify &amp; send on request</div>
                     </button>
                   </div>
                 </div>

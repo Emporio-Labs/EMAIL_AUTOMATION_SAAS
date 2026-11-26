@@ -8,3 +8,5 @@ dist
 # Real deploy env files
 deploy/api.env
 deploy/worker.env
+# Local lab mock logs
+scripts/local/*.jsonl

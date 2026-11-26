@@ -33,6 +33,7 @@ declare global {
         name: string;
         type: 'sandbox' | 'production';
         keyPreview: string;
+        scopes?: string[] | null;
       };
       keyType?: 'sandbox' | 'production';
     }

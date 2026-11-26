@@ -6,19 +6,35 @@
  * suppression, quota, tracking and unsubscribe rules all apply.
  *
  * Progress lives in campaign_contacts.processed_at, so a paused campaign
- * resumes where it stopped and a restart never re-sends a recipient.
+ * resumes where it stopped.
+ *
+ * Duplicate-send protection (flaw B1), see migration 0021:
+ *   - only the instance holding the 'campaign-scheduler' lease runs a tick;
+ *   - recipients are claimed atomically (claim_campaign_contacts), so two
+ *     schedulers never get the same recipient;
+ *   - every job stores its campaign_contact_id under a unique index, and a
+ *     claimed recipient that already has a job (e.g. after a crash between
+ *     sending and marking progress) is marked done instead of sent again.
  */
 
 import type { Request } from 'express';
+import { randomUUID } from 'crypto';
+import { hostname } from 'os';
 import { supabaseAdmin } from './lib/supabase';
 import { PLAN_LIMITS, resolvePlanLimit, type PlanName } from './config/plans';
 import { handleSend, type SendResponse } from './routes/send';
 import { processTenantLimits } from './utils/tenant-limits';
+import { contactIdByEmail, splitByExistingJobs, splitSendResult, type ClaimedContact } from './utils/campaign-chunk';
 
 const TICK_INTERVAL_MS = 15 * 1000;
 const MAX_CHUNK = 500;
 // Per tick, per campaign; keeps one big campaign from starving the others.
 const MAX_CHUNKS_PER_TICK = 10;
+
+const LEASE_NAME = 'campaign-scheduler';
+// Renewed before every chunk, so it only lapses if this instance stops working.
+const LEASE_TTL_SECONDS = 60;
+const INSTANCE_ID = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 
 type CampaignRow = {
   id: string;
@@ -88,6 +104,37 @@ async function setCampaign(id: string, fields: Record<string, unknown>): Promise
     .eq('id', id);
 }
 
+/** Takes or renews the leader lease. False means another instance is the scheduler. */
+async function holdLease(): Promise<boolean> {
+  const { data, error } = await supabaseAdmin.rpc('acquire_scheduler_lease', {
+    p_name: LEASE_NAME,
+    p_holder: INSTANCE_ID,
+    p_ttl_seconds: LEASE_TTL_SECONDS,
+  });
+  if (error) {
+    // Fail closed: without the lease we cannot rule out a second sender.
+    console.error('[campaign-scheduler] Could not acquire leader lease:', error.message);
+    return false;
+  }
+  return data === true;
+}
+
+/** Ids among contactIds that already have an email job (the unique per-recipient key). */
+async function contactIdsWithJobs(contactIds: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (let i = 0; i < contactIds.length; i += 150) {
+    const { data, error } = await supabaseAdmin
+      .from('email_jobs')
+      .select('campaign_contact_id')
+      .in('campaign_contact_id', contactIds.slice(i, i + 150));
+    if (error) throw new Error(`Failed to check existing jobs: ${error.message}`);
+    (data ?? []).forEach((row) => {
+      if (row.campaign_contact_id) found.add(row.campaign_contact_id);
+    });
+  }
+  return found;
+}
+
 async function markProcessed(contactIds: string[], skippedReason: string | null): Promise<void> {
   for (let i = 0; i < contactIds.length; i += 150) {
     await supabaseAdmin
@@ -131,19 +178,59 @@ async function sendChunk(campaign: CampaignRow): Promise<boolean> {
     resolvePlanLimit(tenant.max_recipients_per_send, planLimits.max_recipients_per_send) ?? MAX_CHUNK,
   );
 
-  const { data: pending } = await supabaseAdmin
-    .from('campaign_contacts')
-    .select('id, email')
-    .eq('campaign_id', campaign.id)
-    .is('processed_at', null)
-    .order('created_at', { ascending: true })
-    .limit(chunkSize);
-
-  if (!pending || pending.length === 0) {
-    await setCampaign(campaign.id, { status: 'completed', completed_at: new Date().toISOString(), last_error: null });
-    console.log(`[campaign-scheduler] Campaign ${campaign.id} completed`);
+  // Claim this chunk atomically: no other scheduler can get these recipients.
+  const claimToken = randomUUID();
+  const { data: claimedRows, error: claimError } = await supabaseAdmin.rpc('claim_campaign_contacts', {
+    p_campaign_id: campaign.id,
+    p_limit: chunkSize,
+    p_claim_token: claimToken,
+  });
+  if (claimError) {
+    console.error(`[campaign-scheduler] Failed to claim recipients for ${campaign.id}:`, claimError.message);
     return false;
   }
+  const claimed = (claimedRows ?? []) as ClaimedContact[];
+
+  if (claimed.length === 0) {
+    // Nothing claimable. Complete only when no recipient is left at all; otherwise
+    // the rest are held by a claim in progress (or an abandoned one that will expire).
+    const { count, error: countError } = await supabaseAdmin
+      .from('campaign_contacts')
+      .select('id', { count: 'exact', head: true })
+      .eq('campaign_id', campaign.id)
+      .is('processed_at', null);
+    if (!countError && count === 0) {
+      await setCampaign(campaign.id, { status: 'completed', completed_at: new Date().toISOString(), last_error: null });
+      console.log(`[campaign-scheduler] Campaign ${campaign.id} completed`);
+    }
+    return false;
+  }
+
+  try {
+    return await sendClaimed(campaign, tenant, claimed);
+  } finally {
+    // Hand back recipients not marked processed (temporary errors) so the next tick
+    // retries them. Safe: the unique per-recipient key blocks a second job.
+    const { error: releaseError } = await supabaseAdmin.rpc('release_campaign_contacts', { p_claim_token: claimToken });
+    if (releaseError) {
+      console.error(`[campaign-scheduler] Failed to release claim for ${campaign.id} (it expires on its own):`, releaseError.message);
+    }
+  }
+}
+
+/** Sends one claimed chunk. Returns false when the campaign should stop for this tick. */
+async function sendClaimed(
+  campaign: CampaignRow,
+  tenant: NonNullable<Request['tenant']>,
+  claimed: ClaimedContact[],
+): Promise<boolean> {
+  // A recipient that already has a job was sent before (e.g. the process died
+  // after sending, before marking progress): mark it done, never send again.
+  const { alreadySent, toSend } = splitByExistingJobs(claimed, await contactIdsWithJobs(claimed.map((row) => row.id)));
+  if (alreadySent.length > 0) {
+    await markProcessed(alreadySent.map((row) => row.id), null);
+  }
+  if (toSend.length === 0) return true;
 
   const { response, result } = captureResponse();
   await handleSend(
@@ -153,26 +240,20 @@ async function sendChunk(campaign: CampaignRow): Promise<boolean> {
         subject: campaign.subject,
         html: campaign.html,
         from: campaign.from_email,
-        toEmails: pending.map((row) => row.email),
+        toEmails: toSend.map((row) => row.email),
         campaignId: campaign.id,
         emailType: 'marketing',
       },
     },
     response,
+    { campaignContactIdByEmail: contactIdByEmail(toSend) },
   );
   const { status, body } = result();
-  const ids = pending.map((row) => row.id);
+  const ids = toSend.map((row) => row.id);
 
   if (status === 202 || status === 207 || status === 502) {
     // Jobs exist (queued, or recorded as failed): never resend these recipients.
-    const jobIds: string[] = body.jobIds ?? [];
-    const sentEmails = new Set<string>();
-    for (let i = 0; i < jobIds.length; i += 150) {
-      const { data } = await supabaseAdmin.from('email_jobs').select('to_email').in('job_id', jobIds.slice(i, i + 150));
-      (data ?? []).forEach((row) => sentEmails.add(row.to_email));
-    }
-    const sent = pending.filter((row) => sentEmails.has(row.email)).map((row) => row.id);
-    const skipped = pending.filter((row) => !sentEmails.has(row.email)).map((row) => row.id);
+    const { sent, skipped } = splitSendResult(toSend, await contactIdsWithJobs(ids));
     await markProcessed(sent, null);
     await markProcessed(skipped, 'suppressed_or_unsubscribed');
     if (status === 502) {
@@ -196,7 +277,8 @@ async function sendChunk(campaign: CampaignRow): Promise<boolean> {
     return false;
   }
 
-  // 5xx before jobs were created: leave recipients pending and retry next tick.
+  // 5xx before jobs were created (or a unique-key clash with a parallel send): the
+  // claim is released and the next tick retries; anyone who got a job is skipped then.
   await setCampaign(campaign.id, { last_error: body.error ?? `Temporary error (${status}); retrying` });
   return false;
 }
@@ -207,6 +289,9 @@ export async function runSchedulerTick(): Promise<void> {
   if (ticking) return;
   ticking = true;
   try {
+    // Only one instance schedules at a time (several API instances may run).
+    if (!(await holdLease())) return;
+
     const now = new Date().toISOString();
 
     // Claim due campaigns. The status filter makes this safe if two ticks race.
@@ -232,6 +317,8 @@ export async function runSchedulerTick(): Promise<void> {
 
     for (const campaign of (running ?? []) as CampaignRow[]) {
       for (let i = 0; i < MAX_CHUNKS_PER_TICK; i++) {
+        // Renew the lease before each chunk; stop if another instance took over.
+        if (!(await holdLease())) return;
         try {
           if (!(await sendChunk(campaign))) break;
         } catch (err) {

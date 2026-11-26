@@ -4,14 +4,17 @@ import { z } from 'zod';
 import { env } from '../config/env';
 import { requireAuth } from '../middleware/require-auth';
 import { requireTenant } from '../middleware/require-tenant';
+import { requireAuthOrApiKey } from '../middleware/require-scope';
 import { supabaseAdmin } from '../lib/supabase';
 import { normalizeEmail } from '../utils/normalize-email';
+import { lookupContactByChannel } from '../lib/contact-channels';
+import { handleSend } from './send';
 
 export const campaignsRouter = Router();
 
-const CAMPAIGN_COLUMNS = 'id, tenant_id, name, description, status, subject, html, from_email, scheduled_at, started_at, completed_at, last_error, created_at, updated_at';
+const CAMPAIGN_COLUMNS = 'id, tenant_id, name, description, status, is_active_offer, subject, html, from_email, scheduled_at, started_at, completed_at, last_error, created_at, updated_at';
 
-const CAMPAIGN_LIST_COLUMNS = 'id, tenant_id, name, description, status, subject, scheduled_at, started_at, completed_at, last_error, created_at, updated_at';
+const CAMPAIGN_LIST_COLUMNS = 'id, tenant_id, name, description, status, is_active_offer, subject, scheduled_at, started_at, completed_at, last_error, created_at, updated_at';
 
 const MAX_HTML_BYTES = 200 * 1024;
 const contentFields = {
@@ -28,6 +31,7 @@ const futureDate = z.string().datetime({ offset: true }).refine((v) => new Date(
 const campaignSchema = z.object({
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(500).optional(),
+  isActiveOffer: z.boolean().optional(),
   subject: contentFields.subject.optional(),
   html: contentFields.html.optional(),
   fromEmail: contentFields.fromEmail.optional(),
@@ -37,9 +41,12 @@ const campaignSchema = z.object({
       email: z.string().trim().email(),
       source: z.enum(['list', 'manual']),
     }),
-  ).min(1),
+  ).default([]),
   // Kept for older dashboard builds; new campaigns start as draft or scheduled.
   status: z.enum(['draft', 'scheduled', 'running', 'paused', 'completed']).optional(),
+}).refine((val) => val.contacts.length > 0 || val.isActiveOffer === true, {
+  message: 'Provide at least one contact or mark the campaign as an active offer',
+  path: ['contacts'],
 });
 
 const campaignStatusSchema = z.object({
@@ -49,12 +56,119 @@ const campaignStatusSchema = z.object({
 const updateSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().max(500).nullable().optional(),
+  isActiveOffer: z.boolean().optional(),
   subject: contentFields.subject.optional(),
   html: contentFields.html.optional(),
   fromEmail: contentFields.fromEmail.optional(),
 }).refine((v) => Object.keys(v).length > 0, { message: 'Nothing to update' });
 
 const scheduleSchema = z.object({ scheduledAt: futureDate });
+
+const sendToContactSchema = z.object({
+  email: z.string().trim().email().optional(),
+  channel: z.enum(['whatsapp', 'website']).optional(),
+  address: z.string().trim().min(2).max(160).optional(),
+  requestRef: z.string().trim().min(1).max(200).optional(),
+  emailType: z.enum(['marketing', 'transactional']).default('marketing'),
+}).refine((val) => Boolean(val.email || (val.channel && val.address)), {
+  message: 'Provide email or channel + address',
+});
+
+// ── Scoped / Agent Campaign Routes (API key or dashboard JWT) ────────────────
+
+campaignsRouter.get('/active', requireAuthOrApiKey('campaigns:read'), async (request, response) => {
+  const tenantId = request.tenant!.id;
+  const { data, error } = await supabaseAdmin
+    .from('campaigns')
+    .select('id, name, description, subject, from_email, is_active_offer, status, updated_at')
+    .eq('tenant_id', tenantId)
+    .eq('is_active_offer', true)
+    .not('subject', 'is', null)
+    .not('html', 'is', null)
+    .not('from_email', 'is', null)
+    .order('updated_at', { ascending: false });
+
+  if (error) {
+    response.status(500).json({ error: 'Failed to load active campaigns' });
+    return;
+  }
+
+  response.json({ campaigns: data ?? [] });
+});
+
+campaignsRouter.post('/:campaignId/send-to-contact', requireAuthOrApiKey('emails:send_on_request'), async (request, response) => {
+  const parsed = sendToContactSchema.safeParse(request.body);
+  if (!parsed.success) {
+    response.status(400).json({ error: 'Invalid payload', issues: parsed.error.flatten() });
+    return;
+  }
+
+  const tenantId = request.tenant!.id;
+  let targetEmail = parsed.data.email ? normalizeEmail(parsed.data.email) : null;
+
+  if (parsed.data.channel && parsed.data.address) {
+    const channelRecord = await lookupContactByChannel(tenantId, parsed.data.channel, parsed.data.address);
+    if (!channelRecord || !channelRecord.verified) {
+      response.status(403).json({ error: 'Contact channel does not have a verified email address' });
+      return;
+    }
+    targetEmail = normalizeEmail(channelRecord.email);
+  }
+
+  if (!targetEmail) {
+    response.status(400).json({ error: 'Recipient email could not be resolved' });
+    return;
+  }
+
+  const { data: campaign, error: campaignError } = await supabaseAdmin
+    .from('campaigns')
+    .select('id, name, status, is_active_offer, subject, html, from_email')
+    .eq('tenant_id', tenantId)
+    .eq('id', request.params.campaignId)
+    .maybeSingle();
+
+  if (campaignError) {
+    response.status(500).json({ error: 'Failed to load campaign' });
+    return;
+  }
+  if (!campaign) {
+    response.status(404).json({ error: 'Campaign not found' });
+    return;
+  }
+  if (!campaign.is_active_offer && campaign.status !== 'running') {
+    response.status(409).json({ error: 'Campaign is not marked active for on-request sending' });
+    return;
+  }
+  if (!campaign.subject || !campaign.html || !campaign.from_email) {
+    response.status(422).json({ error: 'Campaign is missing subject, HTML body, or From address' });
+    return;
+  }
+
+  await handleSend(
+    {
+      tenant: request.tenant,
+      apiKey: request.apiKey,
+      keyType: request.keyType,
+      body: {
+        campaignId: campaign.id,
+        from: campaign.from_email,
+        subject: campaign.subject,
+        html: campaign.html,
+        toEmails: [targetEmail],
+        emailType: parsed.data.emailType,
+        requestRef: parsed.data.requestRef,
+      },
+    },
+    response,
+    {
+      directCampaignSend: true,
+      sendReason: 'on_request',
+      requestRef: parsed.data.requestRef ?? null,
+    },
+  );
+});
+
+// ── Dashboard Campaign Routes (JWT only) ─────────────────────────────────────
 
 campaignsRouter.use(requireAuth, requireTenant);
 
@@ -130,7 +244,7 @@ campaignsRouter.post('/', async (request, response) => {
     }, new Map<string, 'list' | 'manual'>()),
   ).map(([email, source]) => ({ email, source }));
 
-  if (dedupedContacts.length === 0) {
+  if (dedupedContacts.length === 0 && parsed.data.isActiveOffer !== true) {
     response.status(400).json({ error: 'No valid contacts provided' });
     return;
   }
@@ -141,6 +255,7 @@ campaignsRouter.post('/', async (request, response) => {
       tenant_id: tenantId as string,
       name: parsed.data.name,
       description: parsed.data.description ?? null,
+      is_active_offer: parsed.data.isActiveOffer ?? false,
       subject: parsed.data.subject ?? null,
       html: parsed.data.html ?? null,
       from_email: parsed.data.fromEmail ? normalizeEmail(parsed.data.fromEmail) : null,
@@ -161,6 +276,7 @@ campaignsRouter.post('/', async (request, response) => {
           tenant_id: tenantId,
           name: parsed.data.name,
           description: parsed.data.description ?? null,
+          is_active_offer: parsed.data.isActiveOffer ?? false,
           status: parsed.data.status,
           contacts_count: dedupedContacts.length,
           created_at: new Date().toISOString(),
@@ -174,34 +290,36 @@ campaignsRouter.post('/', async (request, response) => {
     return;
   }
 
-  const contactRows = dedupedContacts.map((contact) => ({
-    tenant_id: tenantId as string,
-    email: contact.email,
-    updated_at: new Date().toISOString(),
-  }));
+  if (dedupedContacts.length > 0) {
+    const contactRows = dedupedContacts.map((contact) => ({
+      tenant_id: tenantId as string,
+      email: contact.email,
+      updated_at: new Date().toISOString(),
+    }));
 
-  const { error: contactsError } = await supabaseAdmin
-    .from('contacts')
-    .upsert(contactRows, { onConflict: 'tenant_id,email' });
+    const { error: contactsError } = await supabaseAdmin
+      .from('contacts')
+      .upsert(contactRows, { onConflict: 'tenant_id,email' });
 
-  if (contactsError && !env.AUTH_BYPASS) {
-    response.status(500).json({ error: 'Failed to prepare campaign contacts' });
-    return;
-  }
+    if (contactsError && !env.AUTH_BYPASS) {
+      response.status(500).json({ error: 'Failed to prepare campaign contacts' });
+      return;
+    }
 
-  const { error: campaignContactsError } = await supabaseAdmin
-    .from('campaign_contacts')
-    .insert(
-      dedupedContacts.map((contact) => ({
-        campaign_id: data.id,
-        email: contact.email,
-        source_type: contact.source,
-      })),
-    );
+    const { error: campaignContactsError } = await supabaseAdmin
+      .from('campaign_contacts')
+      .insert(
+        dedupedContacts.map((contact) => ({
+          campaign_id: data.id,
+          email: contact.email,
+          source_type: contact.source,
+        })),
+      );
 
-  if (campaignContactsError && !env.AUTH_BYPASS) {
-    response.status(500).json({ error: 'Failed to save campaign recipients' });
-    return;
+    if (campaignContactsError && !env.AUTH_BYPASS) {
+      response.status(500).json({ error: 'Failed to save campaign recipients' });
+      return;
+    }
   }
 
   response.status(201).json({
@@ -344,6 +462,7 @@ campaignsRouter.patch('/:campaignId', async (request, response) => {
   const fields: Record<string, unknown> = { updated_at: new Date().toISOString() };
   if (parsed.data.name !== undefined) fields.name = parsed.data.name;
   if (parsed.data.description !== undefined) fields.description = parsed.data.description;
+  if (parsed.data.isActiveOffer !== undefined) fields.is_active_offer = parsed.data.isActiveOffer;
   if (parsed.data.subject !== undefined) fields.subject = parsed.data.subject;
   if (parsed.data.html !== undefined) fields.html = parsed.data.html;
   if (parsed.data.fromEmail !== undefined) fields.from_email = normalizeEmail(parsed.data.fromEmail);

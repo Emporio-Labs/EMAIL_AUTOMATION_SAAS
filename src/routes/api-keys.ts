@@ -3,6 +3,7 @@ import { z } from 'zod';
 import crypto from 'crypto';
 import { requireAuth } from '../middleware/require-auth';
 import { requireTenant } from '../middleware/require-tenant';
+import { KNOWN_API_KEY_SCOPES } from '../middleware/require-scope';
 import { supabaseAdmin } from '../lib/supabase';
 
 export const apiKeysRouter = Router();
@@ -10,6 +11,7 @@ export const apiKeysRouter = Router();
 const createSchema = z.object({
   name: z.string().trim().min(1).max(120),
   type: z.enum(['sandbox', 'production']),
+  scopes: z.array(z.enum(KNOWN_API_KEY_SCOPES)).min(1).nullable().optional(),
 });
 
 function generateApiKey(type: 'sandbox' | 'production'): string {
@@ -25,7 +27,7 @@ apiKeysRouter.get('/', async (request, response) => {
 
   const { data, error } = await supabaseAdmin
     .from('api_keys')
-    .select('id, name, key_preview, type, created_at, last_used_at, revoked_at')
+    .select('id, name, key_preview, type, scopes, created_at, last_used_at, revoked_at')
     .eq('tenant_id', tenantId as string)
     .is('revoked_at', null)
     .order('created_at', { ascending: false });
@@ -82,9 +84,10 @@ apiKeysRouter.post('/', async (request, response) => {
       key_hash: keyHash,
       key_preview: keyPreview,
       type: parsed.data.type,
+      scopes: parsed.data.scopes ?? null,
       created_by_user_id: userId,
     })
-    .select('id, name, key_preview, type, created_at, last_used_at')
+    .select('id, name, key_preview, type, scopes, created_at, last_used_at')
     .single();
 
   if (error || !data) {

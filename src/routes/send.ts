@@ -5,6 +5,7 @@ import { env } from '../config/env';
 import { requireAuth } from '../middleware/require-auth';
 import { requireApiKey } from '../middleware/require-api-key';
 import { requireTenant } from '../middleware/require-tenant';
+import { hasScope } from '../middleware/require-scope';
 import { supabaseAdmin } from '../lib/supabase';
 import { buildEmailJobMessage, publishEmailJobMessages } from '../lib/sqs';
 import { normalizeEmail } from '../utils/normalize-email';
@@ -35,6 +36,7 @@ const sendSchema = z.object({
   listIds: z.array(z.string().uuid()).optional(),
   campaignId: z.string().uuid().optional(),
   emailType: z.enum(['transactional', 'marketing']).default('marketing'),
+  requestRef: z.string().trim().min(1).max(200).optional(),
 }).refine(
   (val) => {
     const explicitRecipientCount = (val.toEmails?.length ?? 0) + (val.contactIds?.length ?? 0) + (val.listIds?.length ?? 0);
@@ -53,7 +55,17 @@ function hasApiKeyHeader(request: Request): boolean {
 
 async function requireSendAuth(request: Request, response: Response, next: NextFunction): Promise<void> {
   if (hasApiKeyHeader(request)) {
-    await requireApiKey(request, response, next);
+    await requireApiKey(request, response, () => {
+      if (response.headersSent) return;
+      if (!hasScope(request.apiKey?.scopes, 'emails:send_on_request')) {
+        response.status(403).json({
+          error: 'API key is missing required scope "emails:send_on_request"',
+          requiredScope: 'emails:send_on_request',
+        });
+        return;
+      }
+      next();
+    });
     return;
   }
 
@@ -74,9 +86,20 @@ export type SendResponse = {
   setHeader(name: string, value: string): unknown;
 };
 
+// Internal-only options (not part of the public request body).
+export type SendOptions = {
+  // The scheduler passes each recipient's campaign_contacts.id (by normalized
+  // email). It is stored on the job, and a unique index on it makes a second job
+  // for the same campaign recipient impossible.
+  campaignContactIdByEmail?: Map<string, string>;
+  directCampaignSend?: boolean;
+  sendReason?: string | null;
+  requestRef?: string | null;
+};
+
 sendRouter.post('/', (request, response) => handleSend(request, response));
 
-export async function handleSend(request: SendRequest, response: SendResponse): Promise<void> {
+export async function handleSend(request: SendRequest, response: SendResponse, options: SendOptions = {}): Promise<void> {
   const parsed = sendSchema.safeParse(request.body);
 
   if (!parsed.success) {
@@ -89,6 +112,43 @@ export async function handleSend(request: SendRequest, response: SendResponse): 
   const isSandbox = request.keyType === 'sandbox' || forceSandbox;
   const fromEmail = normalizeEmail(parsed.data.from);
   const directRecipients = (parsed.data.toEmails ?? []).map(normalizeEmail);
+  const requestRef = options.requestRef ?? parsed.data.requestRef ?? null;
+
+  // Scoped keys with explicit scopes (not '*') may only send on-request to 1 recipient.
+  const keyScopes = request.apiKey?.scopes;
+  const isRestrictedKey = Array.isArray(keyScopes) && !keyScopes.includes('*');
+  if (isRestrictedKey && !options.directCampaignSend) {
+    const hasBulkTargets =
+      (parsed.data.listIds?.length ?? 0) > 0 ||
+      (parsed.data.contactIds?.length ?? 0) > 0 ||
+      Boolean(parsed.data.campaignId);
+    if (hasBulkTargets || directRecipients.length !== 1) {
+      response.status(403).json({
+        error: 'Scoped "emails:send_on_request" keys may only send to a single direct recipient',
+      });
+      return;
+    }
+  }
+
+  if (requestRef && !env.AUTH_BYPASS) {
+    const { data: existingJob } = await supabaseAdmin
+      .from('email_jobs')
+      .select('job_id')
+      .eq('tenant_id', tenantId as string)
+      .eq('request_ref', requestRef)
+      .maybeSingle();
+
+    if (existingJob) {
+      response.status(200).json({
+        accepted: 1,
+        deduplicated: true,
+        jobIds: [existingJob.job_id],
+        publishedJobs: [{ jobId: existingJob.job_id }],
+        failedJobs: [],
+      });
+      return;
+    }
+  }
 
   const plan = request.tenant?.plan as PlanName;
   const trialEndsAt = request.tenant?.trial_ends_at;
@@ -109,7 +169,17 @@ export async function handleSend(request: SendRequest, response: SendResponse): 
       return;
     }
 
-    if (parsed.data.emailType === 'marketing') {
+    if (parsed.data.emailType === 'marketing' && options.directCampaignSend) {
+      const { data: unsubRows } = await supabaseAdmin
+        .from('contacts')
+        .select('email, is_subscribed')
+        .eq('tenant_id', tenantId as string)
+        .in('email', directRecipients);
+      const unsubscribed = new Set(
+        (unsubRows ?? []).filter((r) => r.is_subscribed === false).map((r) => normalizeEmail(r.email)),
+      );
+      campaignRecipients = directRecipients.filter((email) => !unsubscribed.has(email));
+    } else if (parsed.data.emailType === 'marketing') {
       // With toEmails, only look those up (the scheduler's chunks); otherwise
       // the whole campaign.
       const campaignContactResults = directRecipients.length > 0
@@ -448,6 +518,7 @@ export async function handleSend(request: SendRequest, response: SendResponse): 
       job_id: jobId,
       tenant_id: tenantId as string,
       campaign_id: parsed.data.campaignId ?? null,
+      campaign_contact_id: options.campaignContactIdByEmail?.get(email) ?? null,
       from_email: fromEmail,
       to_email: email,
       subject: parsed.data.subject,
@@ -456,6 +527,8 @@ export async function handleSend(request: SendRequest, response: SendResponse): 
       status: isSandbox ? 'delivered' : 'queued',
       sent_at: sentAt,
       email_type: parsed.data.emailType,
+      send_reason: options.sendReason ?? (requestRef ? 'on_request' : null),
+      request_ref: requestRef,
     };
   });
 
