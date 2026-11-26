@@ -30,6 +30,7 @@ type CampaignItem = {
   name: string;
   description: string | null;
   status: "draft" | "scheduled" | "running" | "paused" | "completed";
+  is_active_offer?: boolean;
   contacts_count: number;
   created_at: string;
   updated_at: string;
@@ -78,9 +79,14 @@ export default function SendsPage() {
   const [activeView, setActiveView] = useState<SendsView>("transactional");
   const [showCampaignModal, setShowCampaignModal] = useState(false);
   const [creatingCampaign, setCreatingCampaign] = useState(false);
+  const [togglingOfferId, setTogglingOfferId] = useState<string | null>(null);
   const [campaignForm, setCampaignForm] = useState({
     name: "",
     description: "",
+    isActiveOffer: false,
+    fromEmail: "",
+    subject: "",
+    html: "",
     contacts: {} as Record<string, "list" | "manual">,
   });
   const [campaignFormError, setCampaignFormError] = useState<string | null>(null);
@@ -371,8 +377,12 @@ export default function SendsPage() {
     event.preventDefault();
     if (!token) return;
 
-    if (campaignContacts.length === 0) {
-      setCampaignFormError("Add at least one campaign contact.");
+    if (!campaignForm.isActiveOffer && campaignContacts.length === 0) {
+      setCampaignFormError("Add at least one campaign contact (or mark as Active for AI requests).");
+      return;
+    }
+    if (campaignForm.isActiveOffer && (!campaignForm.fromEmail || !campaignForm.subject.trim() || !campaignForm.html.trim())) {
+      setCampaignFormError("Active AI offer campaigns need a From address, Subject, and HTML body.");
       return;
     }
 
@@ -385,19 +395,46 @@ export default function SendsPage() {
         body: JSON.stringify({
           name: campaignForm.name,
           description: campaignForm.description || undefined,
+          isActiveOffer: campaignForm.isActiveOffer,
+          fromEmail: campaignForm.isActiveOffer ? campaignForm.fromEmail : undefined,
+          subject: campaignForm.isActiveOffer ? campaignForm.subject : undefined,
+          html: campaignForm.isActiveOffer ? campaignForm.html : undefined,
           contacts: campaignContacts,
         }),
       });
 
+      const createdAsOffer = campaignForm.isActiveOffer;
       setCampaigns((prev) => [response.campaign, ...prev]);
       setShowCampaignModal(false);
-      setCampaignForm({ name: "", description: "", contacts: {} });
+      setCampaignForm({ name: "", description: "", isActiveOffer: false, fromEmail: "", subject: "", html: "", contacts: {} });
       setCampaignManualInput("");
-      router.push(`/sends/campaigns/${response.campaign.id}`);
+      if (createdAsOffer) {
+        addToast("success", `Active AI offer campaign "${response.campaign.name}" created.`);
+      } else {
+        router.push(`/sends/campaigns/${response.campaign.id}`);
+      }
     } catch (err: any) {
       setCampaignFormError(err?.message ?? "Failed to create campaign");
     } finally {
       setCreatingCampaign(false);
+    }
+  }
+
+  async function handleToggleActiveOffer(campaign: CampaignItem) {
+    if (!token) return;
+    const nextValue = !campaign.is_active_offer;
+    setTogglingOfferId(campaign.id);
+    try {
+      const res = await apiFetch<{ campaign: CampaignItem }>(`/v1/campaigns/${campaign.id}`, token, {
+        method: "PATCH",
+        body: JSON.stringify({ isActiveOffer: nextValue }),
+      });
+      setCampaigns((prev) => prev.map((c) => (c.id === campaign.id ? res.campaign : c)));
+      addToast("success", nextValue ? `"${campaign.name}" is now active for AI requests.` : `"${campaign.name}" turned off for AI requests.`);
+    } catch (err: any) {
+      addToast("error", err?.message ?? "Failed to update AI offer status.");
+    } finally {
+      setTogglingOfferId(null);
     }
   }
 
@@ -965,6 +1002,7 @@ export default function SendsPage() {
                   <tr className="border-b border-border">
                     <th className="px-2 py-3 text-left">Campaign name</th>
                     <th className="px-2 py-3 text-left">Description</th>
+                    <th className="px-2 py-3 text-left">AI Offer</th>
                     <th className="px-2 py-3 text-left">Contacts</th>
                     <th className="px-2 py-3 text-left">Mail history</th>
                     <th className="px-2 py-3 text-left">Analytics</th>
@@ -974,14 +1012,28 @@ export default function SendsPage() {
                 </thead>
                 <tbody>
                   {loadingCampaigns ? (
-                    <tr><td className="px-2 py-4 text-muted" colSpan={7}>Loading campaigns...</td></tr>
+                    <tr><td className="px-2 py-4 text-muted" colSpan={8}>Loading campaigns...</td></tr>
                   ) : campaignError ? (
-                    <tr><td className="px-2 py-4 text-red-600" colSpan={7}>{campaignError}</td></tr>
+                    <tr><td className="px-2 py-4 text-red-600" colSpan={8}>{campaignError}</td></tr>
                   ) : campaigns.length ? (
                     campaigns.map((campaign) => (
                       <tr key={campaign.id} className="border-b border-border/60">
                         <td className="px-2 py-3 text-foreground font-medium">{campaign.name}</td>
                         <td className="px-2 py-3 text-muted">{campaign.description ?? "—"}</td>
+                        <td className="px-2 py-3">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleActiveOffer(campaign)}
+                            disabled={togglingOfferId === campaign.id}
+                            className={`h-7 rounded-full px-3 text-xs font-semibold transition inline-flex items-center ${
+                              campaign.is_active_offer
+                                ? "bg-emerald-100 text-emerald-800 border border-emerald-300 hover:bg-emerald-200"
+                                : "border border-border text-muted hover:text-foreground"
+                            }`}
+                          >
+                            {togglingOfferId === campaign.id ? "..." : campaign.is_active_offer ? "Active" : "Off"}
+                          </button>
+                        </td>
                         <td className="px-2 py-3 text-muted">
                           {campaign.contacts_count} contact{campaign.contacts_count === 1 ? "" : "s"}
                         </td>
@@ -1017,7 +1069,7 @@ export default function SendsPage() {
                     ))
                   ) : (
                     <tr>
-                      <td className="px-2 py-8 text-center text-muted" colSpan={7}>
+                      <td className="px-2 py-8 text-center text-muted" colSpan={8}>
                         No campaigns yet. Create one to start tracking marketing activity.
                       </td>
                     </tr>
@@ -1034,7 +1086,7 @@ export default function SendsPage() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm fade-in"
           onClick={(e) => { if (e.target === e.currentTarget) setShowCampaignModal(false); }}
         >
-          <div className="w-full max-w-lg rounded-3xl border border-border bg-surface px-8 py-8 card-shadow fade-in">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl border border-border bg-surface px-8 py-8 card-shadow fade-in">
             <div className="flex items-center justify-between mb-6">
               <h2 className="font-display text-2xl">Add a campaign</h2>
               <button onClick={() => setShowCampaignModal(false)} className="flex h-8 w-8 items-center justify-center rounded-full text-muted hover:bg-surface-muted transition" aria-label="Close">×</button>
@@ -1054,11 +1106,66 @@ export default function SendsPage() {
               <label className="flex flex-col gap-2 text-sm text-muted">
                 Description
                 <textarea
-                  className="min-h-[96px] rounded-xl border border-border bg-surface-muted px-4 py-3 text-sm text-foreground outline-none focus:border-accent resize-none"
+                  className="min-h-[80px] rounded-xl border border-border bg-surface-muted px-4 py-3 text-sm text-foreground outline-none focus:border-accent resize-none"
                   value={campaignForm.description}
                   onChange={(e) => setCampaignForm({ ...campaignForm, description: e.target.value })}
                 />
               </label>
+
+              <label className="flex items-center gap-3 rounded-xl border border-border bg-surface-muted px-4 py-3 text-sm text-foreground cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={campaignForm.isActiveOffer}
+                  onChange={(e) => setCampaignForm({
+                    ...campaignForm,
+                    isActiveOffer: e.target.checked,
+                    fromEmail: campaignForm.fromEmail || sendingAddresses[0]?.address || "",
+                  })}
+                />
+                <span>
+                  <strong>Active for AI requests</strong>
+                  <span className="block text-xs text-muted">Allow the WhatsApp chatbot to send this email on demand (no bulk contact list needed).</span>
+                </span>
+              </label>
+
+              {campaignForm.isActiveOffer && (
+                <div className="flex flex-col gap-3 rounded-xl border border-border bg-surface-muted/60 p-4">
+                  <label className="flex flex-col gap-1.5 text-sm text-muted">
+                    From address *
+                    <select
+                      className="h-10 rounded-xl border border-border bg-surface px-3 text-sm text-foreground outline-none focus:border-accent"
+                      value={campaignForm.fromEmail}
+                      onChange={(e) => setCampaignForm({ ...campaignForm, fromEmail: e.target.value })}
+                      required
+                    >
+                      <option value="">Select sending address...</option>
+                      {sendingAddresses.map((addr) => (
+                        <option key={addr.id} value={addr.address}>{addr.address}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1.5 text-sm text-muted">
+                    Email subject *
+                    <input
+                      className="h-10 rounded-xl border border-border bg-surface px-3 text-sm text-foreground outline-none focus:border-accent"
+                      placeholder="e.g. Yugaas AI Solutions — Latest Plans & Pricing"
+                      value={campaignForm.subject}
+                      onChange={(e) => setCampaignForm({ ...campaignForm, subject: e.target.value })}
+                      required
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5 text-sm text-muted">
+                    HTML body *
+                    <textarea
+                      className="min-h-[110px] rounded-xl border border-border bg-surface px-3 py-2 text-xs font-mono text-foreground outline-none focus:border-accent"
+                      placeholder="<h1>Latest Plans...</h1>"
+                      value={campaignForm.html}
+                      onChange={(e) => setCampaignForm({ ...campaignForm, html: e.target.value })}
+                      required
+                    />
+                  </label>
+                </div>
+              )}
 
               <label className="flex flex-col gap-2 text-sm text-muted">
                 Campaign Contacts
