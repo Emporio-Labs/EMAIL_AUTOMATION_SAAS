@@ -8,6 +8,7 @@ import { requireAuthOrApiKey } from '../middleware/require-scope';
 import { supabaseAdmin } from '../lib/supabase';
 import { normalizeEmail } from '../utils/normalize-email';
 import {
+  ChannelVerifyRefused,
   confirmChannelVerification,
   lookupContactByChannel,
   startChannelVerification,
@@ -83,11 +84,21 @@ contactsRouter.post('/verify/start', requireAuthOrApiKey('contacts:verify'), asy
       address: parsed.data.address,
       email: parsed.data.email,
       from: parsed.data.from,
+      tenantRateLimit: request.tenant!.rateLimit ?? null,
     });
     response.status(202).json(result);
   } catch (err) {
+    if (err instanceof ChannelVerifyRefused) {
+      if (err.retryAfterSeconds) response.setHeader('Retry-After', String(err.retryAfterSeconds));
+      response.status(err.status).json({
+        error: err.message,
+        reason: err.reason,
+        ...(err.retryAfterSeconds ? { retry_after_seconds: err.retryAfterSeconds } : {}),
+      });
+      return;
+    }
     console.error('[contacts/verify/start] error:', err);
-    response.status(500).json({ error: (err as Error).message || 'Failed to start email verification' });
+    response.status(500).json({ error: 'Failed to start email verification' });
   }
 });
 

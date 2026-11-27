@@ -61,3 +61,24 @@ test('normalizeChannelAddress strips WhatsApp formatting and masks email', async
   assert.equal(maskEmailAddress('priya@example.com'), 'p***@example.com');
   assert.equal(channelVerifyPurpose('whatsapp', '919876543210'), 'channel_verify:whatsapp:919876543210');
 });
+
+test('channelVerifyRefusal caps codes per chat number, per email and per tenant', async () => {
+  const { channelVerifyRefusal, CHANNEL_VERIFY_LIMITS } = await import('../src/lib/contact-channels');
+  const quiet = { addressLastHour: 0, emailLastMinute: 0, emailLastHour: 0, tenantLastMinute: 0 };
+
+  assert.equal(channelVerifyRefusal(quiet), null);
+  assert.equal(channelVerifyRefusal({ ...quiet, addressLastHour: CHANNEL_VERIFY_LIMITS.perAddressPerHour - 1 }), null);
+
+  const byNumber = channelVerifyRefusal({ ...quiet, addressLastHour: CHANNEL_VERIFY_LIMITS.perAddressPerHour });
+  assert.equal(byNumber?.status, 429);
+  assert.equal(byNumber?.reason, 'address_rate_limited');
+  assert.equal(byNumber?.retryAfterSeconds, 3600);
+
+  // Many WhatsApp numbers targeting one inbox are stopped by the per-email caps.
+  assert.equal(channelVerifyRefusal({ ...quiet, emailLastMinute: 1 })?.reason, 'email_rate_limited');
+  assert.equal(channelVerifyRefusal({ ...quiet, emailLastMinute: 1 })?.retryAfterSeconds, 60);
+  assert.equal(channelVerifyRefusal({ ...quiet, emailLastHour: CHANNEL_VERIFY_LIMITS.perEmailPerHour })?.reason, 'email_rate_limited');
+
+  assert.equal(channelVerifyRefusal({ ...quiet, tenantLastMinute: 10 }, 10)?.reason, 'tenant_rate_limited');
+  assert.equal(channelVerifyRefusal({ ...quiet, tenantLastMinute: 9 }, 10), null);
+});

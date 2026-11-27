@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import { env } from '../config/env';
 import { supabaseAdmin } from './supabase';
 import { buildEmailJobMessage, publishEmailJobMessage } from './sqs';
-import { generateOtpCode, hashOtpCode, normalizeOtpInput, renderOtpEmail } from './otp';
+import { OTP_LIMITS, generateOtpCode, hashOtpCode, normalizeOtpInput, renderOtpEmail } from './otp';
 import { normalizeEmail } from '../utils/normalize-email';
 import { computeHtmlHash } from '../utils/hash';
 
@@ -25,6 +25,97 @@ export function maskEmailAddress(email: string): string {
 
 export function channelVerifyPurpose(channel: SupportedChannel, normalizedAddress: string): string {
   return `channel_verify:${channel}:${normalizedAddress}`;
+}
+
+/**
+ * Caps on verification codes started from a chat channel. Anyone can type any email address into
+ * WhatsApp, so without these one number (or a few) could flood a stranger's inbox with codes.
+ * Channel codes live in otp_codes, so they also count towards the /v1/otp per-email limits.
+ */
+export const CHANNEL_VERIFY_LIMITS = {
+  perAddressPerHour: 3, // one WhatsApp number, any email addresses
+  perEmailPerMinute: OTP_LIMITS.perEmailPerMinute,
+  perEmailPerHour: 3, // one email address, any WhatsApp numbers
+  perTenantPerMinuteDefault: OTP_LIMITS.perTenantPerMinuteDefault,
+};
+
+export type ChannelVerifyRefusalReason = 'suppressed' | 'address_rate_limited' | 'email_rate_limited' | 'tenant_rate_limited';
+
+/** Thrown by startChannelVerification when no code may be sent; the route maps it to 422/429. */
+export class ChannelVerifyRefused extends Error {
+  constructor(
+    public readonly status: 422 | 429,
+    public readonly reason: ChannelVerifyRefusalReason,
+    message: string,
+    public readonly retryAfterSeconds?: number,
+  ) {
+    super(message);
+    this.name = 'ChannelVerifyRefused';
+  }
+}
+
+/** Pure check of the recent-send counts against CHANNEL_VERIFY_LIMITS; null means a code may be sent. */
+export function channelVerifyRefusal(
+  counts: { addressLastHour: number; emailLastMinute: number; emailLastHour: number; tenantLastMinute: number },
+  tenantPerMinute: number = CHANNEL_VERIFY_LIMITS.perTenantPerMinuteDefault,
+): ChannelVerifyRefused | null {
+  if (counts.addressLastHour >= CHANNEL_VERIFY_LIMITS.perAddressPerHour) {
+    return new ChannelVerifyRefused(429, 'address_rate_limited',
+      `At most ${CHANNEL_VERIFY_LIMITS.perAddressPerHour} verification codes per chat number per hour.`, 3600);
+  }
+  if (counts.emailLastMinute >= CHANNEL_VERIFY_LIMITS.perEmailPerMinute) {
+    return new ChannelVerifyRefused(429, 'email_rate_limited',
+      'A code was just sent to this address. Wait a minute before asking for another.', 60);
+  }
+  if (counts.emailLastHour >= CHANNEL_VERIFY_LIMITS.perEmailPerHour) {
+    return new ChannelVerifyRefused(429, 'email_rate_limited',
+      `At most ${CHANNEL_VERIFY_LIMITS.perEmailPerHour} verification codes per email address per hour.`, 3600);
+  }
+  if (counts.tenantLastMinute >= tenantPerMinute) {
+    return new ChannelVerifyRefused(429, 'tenant_rate_limited', `This account allows ${tenantPerMinute} codes per minute.`, 60);
+  }
+  return null;
+}
+
+async function assertChannelVerifyAllowed(tenantId: string, purpose: string, email: string, tenantRateLimit?: number | null): Promise<void> {
+  const { data: suppressedRow } = await supabaseAdmin
+    .from('suppressed')
+    .select('email')
+    .eq('email', email)
+    .or(`tenant_id.eq.${tenantId},tenant_id.is.null`)
+    .limit(1)
+    .maybeSingle();
+  if (suppressedRow) {
+    throw new ChannelVerifyRefused(422, 'suppressed', 'This address previously bounced or marked mail as spam, so no code was sent.');
+  }
+
+  const since = new Date(Date.now() - 3600 * 1000).toISOString();
+  const [{ data: counts, error: countsError }, { count: addressLastHour, error: addressError }] = await Promise.all([
+    supabaseAdmin.rpc('otp_rate_counts', { p_tenant_id: tenantId, p_email: email, p_client_ip: null }),
+    supabaseAdmin
+      .from('otp_codes')
+      .select('id', { count: 'exact', head: true })
+      .eq('tenant_id', tenantId)
+      .eq('purpose', purpose)
+      .gt('created_at', since),
+  ]);
+  if (countsError || addressError) {
+    throw new Error('Failed to check verification rate limits');
+  }
+
+  const c = (Array.isArray(counts) ? counts[0] : counts) as Record<string, number>;
+  const refusal = channelVerifyRefusal(
+    {
+      addressLastHour: addressLastHour ?? 0,
+      emailLastMinute: c?.email_last_minute ?? 0,
+      emailLastHour: c?.email_last_hour ?? 0,
+      tenantLastMinute: c?.tenant_last_minute ?? 0,
+    },
+    tenantRateLimit && tenantRateLimit > 0 ? tenantRateLimit : CHANNEL_VERIFY_LIMITS.perTenantPerMinuteDefault,
+  );
+  if (refusal) {
+    throw refusal;
+  }
 }
 
 async function resolveVerificationSender(tenantId: string, preferredFrom?: string): Promise<string> {
@@ -70,12 +161,16 @@ export async function startChannelVerification(input: {
   address: string;
   email: string;
   from?: string;
+  tenantRateLimit?: number | null;
 }): Promise<{ codeId: string; maskedEmail: string; expiresIn: number }> {
   const address = normalizeChannelAddress(input.channel, input.address);
   const email = normalizeEmail(input.email);
   const purpose = channelVerifyPurpose(input.channel, address);
   const ttlSeconds = 600;
   const maxAttempts = 5;
+
+  // Before anything is written: suppression list and send caps (throws ChannelVerifyRefused).
+  await assertChannelVerifyAllowed(input.tenantId, purpose, email, input.tenantRateLimit);
 
   // Supersede older pending verification codes for the same channel address.
   await supabaseAdmin
