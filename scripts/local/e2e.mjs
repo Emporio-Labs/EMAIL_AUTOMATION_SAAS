@@ -102,7 +102,9 @@ const promo = sentTo((m) => m.Content.Simple.Subject.Data === `promo ${run}`);
 check('Marketing email has footer and List-Unsubscribe', promo.length > 0 && /unsubscribe/i.test(promo[0].Content.Simple.Body.Html.Data) && promo[0].Content.Simple.Headers.some((h) => h.Name === 'List-Unsubscribe'));
 
 // ── 7. Signed click tracking ─────────────────────────────────────────────────
-const link = promo[0]?.Content.Simple.Body.Html.Data.match(/href="(http:\/\/localhost:3000\/t\/c\/[^"]+)"/)?.[1];
+// Tracking links use the API's BASE_URL, which the lab sets to the same address as API.
+const apiPattern = API.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+const link = promo[0]?.Content.Simple.Body.Html.Data.match(new RegExp(`href="(${apiPattern}/t/c/[^"]+)"`))?.[1];
 const good = link ? await fetch(link, { redirect: 'manual' }) : null;
 check('7. Signed click link redirects to the real URL', good?.status === 302 && good.headers.get('location') === 'https://shop.test/?a=1&b=2', `${good?.status} ${good?.headers.get('location')}`);
 const parts = link?.split('/') ?? [];
