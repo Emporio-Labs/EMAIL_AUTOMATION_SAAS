@@ -80,6 +80,15 @@ written to be safe on a database that already ran the old copy, and it also
 finishes the backfill if the old copy failed part-way (it errored on any
 database that already had email jobs).
 
+`0020_ops_dashboard.sql` adds the YUGAAS operations dashboard tables
+(`ops_clients`, `ops_health_checks`, `ops_issues`) and seeds the four client
+systems (Chapter 5 Café, FitFlix, WrenchCloud, AAAyan Immunotech). Only system
+admins see the page (`/operations`). The API checks each client's health URL
+every 5 minutes while `RUN_BACKGROUND_JOBS` is on. Report emails are matched to
+a client by `tags.client` (the client's tag), or, for untagged mail, by the
+client's report sender when no other client shares it. Report automations
+should send with `tags: { kind: "weekly-report", client: "<tag>" }`.
+
 ## 3. The server
 
 ```bash

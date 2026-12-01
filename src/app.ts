@@ -16,6 +16,7 @@ import { sendRouter } from './routes/send';
 import { unsubscribeRouter } from './routes/unsubscribe';
 import { sendingAddressesRouter } from './routes/sending-addresses';
 import { adminRouter } from './routes/admin';
+import { opsRouter } from './routes/ops';
 import { trackingRouter } from './routes/tracking';
 import { emailsRouter } from './routes/emails';
 import { otpRouter, otpSettingsRouter } from './routes/otp';
@@ -52,6 +53,7 @@ export function createApp() {
   app.use('/v1/otp', otpRouter);
   app.use('/v1/webhooks', webhooksRouter);
   app.use('/v1/unsubscribe', unsubscribeRouter);
+  app.use('/v1/admin/ops', opsRouter);
   app.use('/v1/admin', adminRouter);
   app.use('/t', trackingRouter);
   app.post('/internal/webhooks/dispatch', dispatchWebhooksHandler);

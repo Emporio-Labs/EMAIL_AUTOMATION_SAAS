@@ -20,7 +20,7 @@ export function Sidebar() {
   const { isAdmin } = useAuth();
 
   const visibleItems = isAdmin 
-    ? [...navItems, { href: "/admin", label: "Admin Panel" }] 
+    ? [{ href: "/operations", label: "Operations" }, ...navItems, { href: "/admin", label: "Admin Panel" }]
     : navItems;
 
   return (
